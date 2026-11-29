@@ -38,16 +38,32 @@ class AddonSourceResolver:
             return None
 
         plugins = self.db.get_all_plugins()
-        audio_sources = [
-            p for p in plugins 
+        raw_audio_sources = [
+            p for p in plugins
             if p.get("type") == "audio_source" and bool(p.get("enabled"))
         ]
+        # Deduplicate identical addon endpoints so we don't hit the same server twice
+        seen_endpoints = set()
+        audio_sources = []
+        for p in raw_audio_sources:
+            ep = p.get("endpoint", "").strip().rstrip("/")
+            if ep and ep not in seen_endpoints:
+                seen_endpoints.add(ep)
+                audio_sources.append(p)
 
         import re
         clean_title = re.sub(r'\(.*?\)|\[.*?\]', '', title)
         clean_title = re.split(r'\||–|—|-', clean_title)[0].strip()
         clean_artist = re.split(r',|&|feat|ft\.', artist, flags=re.IGNORECASE)[0].strip()
-        search_query = f"{clean_title} {clean_artist}".strip() if clean_artist else clean_title
+        # Preserve all artist tokens for accurate candidate ranking (e.g. "Sayeed Quadri, K.K., Pritam")
+        all_artists = [a.strip() for a in re.split(r',|&|feat\.?|ft\.?|/', artist, flags=re.IGNORECASE) if a.strip()]
+        artist_match_str = " | ".join(all_artists) if all_artists else clean_artist
+        # When track has multiple artists (lyricist/composer/singers) or a distinctive title,
+        # searching clean_title first avoids missing exact artist order mismatches (e.g. "Pritam, KK" vs "Sayeed Quadri, K.K., Pritam").
+        if len(clean_title) >= 5 and (len(all_artists) > 1 or not clean_artist):
+            search_query = clean_title
+        else:
+            search_query = f"{clean_title} {clean_artist}".strip() if clean_artist else clean_title
 
         headers = {
             "User-Agent": "YT-Z/1.0.0 (Windows x86_64; Lossless Client)",
@@ -63,7 +79,7 @@ class AddonSourceResolver:
                         self._query_single_source,
                         source,
                         clean_title,
-                        clean_artist,
+                        artist_match_str,
                         search_query,
                         duration,
                         quality_preference,
@@ -122,34 +138,40 @@ class AddonSourceResolver:
         except Exception:
             candidates = [(clean_title, clean_artist)]
 
-        # 1. Query Built-In Lossless Master Bridge (PencariMusic / Eclipse) directly for FLAC
+        # 1. Query Built-In Lossless Master Bridge (PencariMusic / Eclipse) only if not already queried
         if quality_preference in ("lossless", "high", "auto") and candidates:
-            p_source = {
-                "name": "PencariMusic",
-                "endpoint": "https://stream.pencarimovie.com/66ff097863dedb7ccd8401d5ffe616f3/eclipse",
-                "api_key": ""
-            }
-            cand_t, cand_a = candidates[0]
-            p_res = self._query_single_source(
-                p_source,
-                cand_t,
-                cand_a,
-                f"{cand_t} {cand_a}".strip(),
-                duration,
-                quality_preference,
-                title,
-                artist,
-                headers
+            already_has_pencari = any(
+                "pencarimovie.com" in str(p.get("endpoint", "")).lower()
+                for p in self.db.get_all_plugins()
+                if p.get("type") == "audio_source" and bool(p.get("enabled"))
             )
-            if p_res and p_res.get("is_lossless"):
-                return p_res
+            if not already_has_pencari:
+                p_source = {
+                    "name": "PencariMusic",
+                    "endpoint": "https://stream.pencarimovie.com/66ff097863dedb7ccd8401d5ffe616f3/eclipse",
+                    "api_key": ""
+                }
+                cand_t, cand_a = candidates[0]
+                p_res = self._query_single_source(
+                    p_source,
+                    cand_t,
+                    cand_a,
+                    f"{cand_t} {cand_a}".strip(),
+                    duration,
+                    quality_preference,
+                    title,
+                    artist,
+                    headers
+                )
+                if p_res and p_res.get("is_lossless"):
+                    return p_res
 
         api_mirrors = [
             "https://jiosaavn-api-gold.vercel.app/search/songs?query=",
             "https://saavn.dev/api/search/songs?query=",
         ]
 
-        for cand_title, cand_artist in candidates[:3]:
+        for cand_title, cand_artist in candidates[:2]:
             q_str = f"{cand_title} {cand_artist}".strip()
             encoded_q = urllib.parse.quote(q_str)
 
@@ -159,7 +181,7 @@ class AddonSourceResolver:
                     if resp.status_code == 200:
                         data = resp.json().get("data", {}).get("results", [])
                         if data and isinstance(data, list):
-                            for s in data[:3]:
+                            for s in data[:2]:
                                 dl_urls = s.get("downloadUrl", [])
                                 if dl_urls:
                                     best = dl_urls[-1]
@@ -299,15 +321,21 @@ class AddonSourceResolver:
             queries_to_try.append(clean_title)
 
         # 1. BitChord & Eclipse Addon Protocol (/search?q={query} -> /stream/{id})
+        is_bitchord_api = False
+        is_dead_404 = False
         for cand_base in cand_bases:
             cand_clean = cand_base.rstrip("/")
             for q_text in queries_to_try:
                 try:
                     search_url = f"{cand_clean}/search?q={urllib.parse.quote(q_text)}"
-                    resp = requests.get(search_url, headers=req_headers, timeout=2.5)
+                    resp = requests.get(search_url, headers=req_headers, timeout=3.5)
                     if resp.status_code in (401, 403):
                         continue
+                    if resp.status_code == 404:
+                        is_dead_404 = True
+                        break
                     if resp.status_code == 200 and "application/json" in resp.headers.get("Content-Type", "").lower():
+                        is_bitchord_api = True
                         data = resp.json()
                         raw_tracks = data.get("tracks") or data.get("results") or data.get("items") or []
                         if isinstance(raw_tracks, list) and len(raw_tracks) > 0:
@@ -319,7 +347,17 @@ class AddonSourceResolver:
 
                                 s_url = f"{cand_clean}/stream/{urllib.parse.quote(str(track_id))}"
                                 try:
-                                    s_resp = requests.get(s_url, headers=req_headers, timeout=2.5, allow_redirects=True)
+                                    import time as _time
+                                    s_resp = None
+                                    for _attempt in range(2):
+                                        s_resp = requests.get(s_url, headers=req_headers, timeout=4.0, allow_redirects=True)
+                                        if s_resp.status_code in (503, 429) and _attempt == 0:
+                                            logger.debug(f"Addon '{addon_name}' returned {s_resp.status_code} for {track_id}, retrying after 0.8s...")
+                                            _time.sleep(0.8)
+                                            continue
+                                        break
+                                    if s_resp is None:
+                                        continue
                                     if s_resp.status_code == 200:
                                         if "application/json" in s_resp.headers.get("Content-Type", "").lower():
                                             s_data = s_resp.json()
@@ -349,6 +387,12 @@ class AddonSourceResolver:
                                     logger.debug(f"Failed stream endpoint {s_url}: {se}")
                 except Exception as e:
                     logger.debug(f"Addon '{addon_name}' search failed on {cand_clean}: {e}")
+            if is_dead_404:
+                break
+
+        # If endpoint already confirmed 404 or BitChord JSON API without playable stream, skip slow fallback protocols
+        if is_dead_404 or is_bitchord_api:
+            return None
 
         # 2. Single-shot /resolve (Fast 2.0s timeout)
         try:
@@ -391,7 +435,7 @@ class AddonSourceResolver:
         # 4. Stremio / PencariMovie Addon Protocol (/catalog/... -> /stream/...)
         try:
             stremio_base = base_url.replace("/manifest.json", "").rstrip("/")
-            for c_type in ["movie", "series", "music", "track"]:
+            for c_type in ["music", "track"]:
                 c_url = f"{stremio_base}/catalog/{c_type}/pm_music_search/search={urllib.parse.quote(search_query)}.json"
                 c_resp = requests.get(c_url, headers=req_headers, timeout=2.0)
                 if c_resp.status_code == 200:
@@ -475,10 +519,11 @@ class AddonSourceResolver:
                     elif dur_diff > 35 and (dur_diff / target_duration) > 0.20:
                         score -= 300
 
-            # 3. Artist matching
-            if target_a and (target_a in c_artist or c_artist in target_a):
+            # 3. Artist matching (check across all artist tokens split by | or ,)
+            artist_tokens = [a.strip() for a in re.split(r'\||,|&|feat\.?|ft\.?', target_a) if a.strip()]
+            if artist_tokens and any(tok in c_artist or c_artist in tok for tok in artist_tokens):
                 score += 35
-            elif not target_a:
+            elif not artist_tokens:
                 score += 5
 
             # 4. Format & Lossless priority
@@ -509,7 +554,7 @@ class AddonSourceResolver:
         try:
             probe_headers = dict(headers)
             probe_headers["Range"] = "bytes=0-16383"
-            probe = requests.get(media_url, headers=probe_headers, timeout=2.5, stream=True)
+            probe = requests.get(media_url, headers=probe_headers, timeout=3.2, stream=True)
             if probe.status_code not in (200, 206):
                 logger.debug(f"Stream probe returned non-200/206 status: {probe.status_code}")
                 return None

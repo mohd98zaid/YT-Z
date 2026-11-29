@@ -214,9 +214,11 @@ def parse_ttml(xml_text: str) -> List[Dict[str, Any]]:
 class LyricsEngine:
     def __init__(self, db: DatabaseManager):
         self.db = db
+        self._lrcred_disabled_until = 0.0
 
     def get_lyrics(self, title: str, artist: str, duration: int = 0) -> Dict[str, Any]:
         """Fetch lyrics with cascading provider fallbacks & caching"""
+        import time
         cache_key = f"{artist.lower().strip()}_{title.lower().strip()}"
         cached = self.db.get_cached_lyrics(cache_key)
         if cached:
@@ -229,8 +231,8 @@ class LyricsEngine:
         candidates = generate_search_candidates(title, artist)
         plain_fallback = None
 
-        for cand_title, cand_artist in candidates:
-            # 1. Try LRCLIB
+        # 1. Try LRCLIB across top candidates first (fastest & highest accuracy)
+        for cand_title, cand_artist in candidates[:4]:
             lrclib_res = self._fetch_lrclib(cand_title, cand_artist, duration)
             if lrclib_res:
                 if lrclib_res.get("synced"):
@@ -239,17 +241,19 @@ class LyricsEngine:
                 elif not plain_fallback:
                     plain_fallback = lrclib_res
 
-            # 2. Try lrc.red (search for track isrc or title)
-            lrcred_res = self._fetch_lrcred(cand_title, cand_artist)
-            if lrcred_res:
-                self.db.cache_lyrics(cache_key, lrcred_res["lines"], "lrc.red")
-                return lrcred_res
-
-            # 3. Try KuGou
+        # 2. Try KuGou across top 2 candidates
+        for cand_title, cand_artist in candidates[:2]:
             kugou_res = self._fetch_kugou(cand_title, cand_artist)
             if kugou_res:
                 self.db.cache_lyrics(cache_key, kugou_res["lines"], "KuGou")
                 return kugou_res
+
+        # 3. Try lrc.red only if not recently 404/unreachable
+        if time.time() > self._lrcred_disabled_until and candidates:
+            lrcred_res = self._fetch_lrcred(candidates[0][0], candidates[0][1])
+            if lrcred_res:
+                self.db.cache_lyrics(cache_key, lrcred_res["lines"], "lrc.red")
+                return lrcred_res
 
         if plain_fallback:
             return plain_fallback
@@ -304,23 +308,29 @@ class LyricsEngine:
         return None
 
     def _fetch_lrcred(self, title: str, artist: str) -> Optional[Dict[str, Any]]:
+        import time
         try:
             # Search lrc.red API
             resp = requests.get(
                 "https://lrc.red/api/search",
                 params={"query": f"{title} {artist}"},
-                timeout=4
+                timeout=3
             )
-            if resp.status_code == 200:
+            if resp.status_code == 404:
+                self._lrcred_disabled_until = time.time() + 600
+                return None
+            if resp.status_code == 200 and "json" in resp.headers.get("Content-Type", "").lower():
                 hits = resp.json()
                 if isinstance(hits, list) and hits:
                     best_isrc = hits[0].get("isrc")
                     if best_isrc:
-                        ttml_resp = requests.get(f"https://lrc.red/s/{best_isrc}.ttml", timeout=4)
+                        ttml_resp = requests.get(f"https://lrc.red/s/{best_isrc}.ttml", timeout=3)
                         if ttml_resp.status_code == 200:
                             parsed = parse_ttml(ttml_resp.text)
                             if parsed:
                                 return {"synced": True, "provider": "lrc.red (Apple Syllable)", "lines": parsed}
+            else:
+                self._lrcred_disabled_until = time.time() + 600
         except Exception as e:
             logger.debug(f"lrc.red fetch error: {e}")
         return None

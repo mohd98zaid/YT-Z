@@ -269,11 +269,11 @@ async def proxy_thumbnail(url: str = Query(...)):
 # ==================== YouTube Music Discovery ====================
 
 @app.get("/api/ytm/home")
-async def get_ytm_home():
+def get_ytm_home():
     return ytmusic_svc.get_home()
 
 @app.get("/api/ytm/quick-picks")
-async def get_quick_picks(
+def get_quick_picks(
     refresh: bool = Query(False),
     mood: Optional[str] = Query(None),
     limit: int = Query(10)
@@ -281,48 +281,48 @@ async def get_quick_picks(
     return ytmusic_svc.get_quick_picks(refresh=refresh, mood=mood, limit=limit)
 
 @app.get("/api/ytm/charts")
-async def get_ytm_charts(country: str = Query("IN")):
+def get_ytm_charts(country: str = Query("IN")):
     return ytmusic_svc.get_charts(country)
 
 @app.get("/api/ytm/moods")
-async def get_mood_categories():
+def get_mood_categories():
     return ytmusic_svc.get_mood_categories()
 
 @app.get("/api/ytm/moods/playlists")
-async def get_mood_playlists(params: str = Query(...)):
+def get_mood_playlists(params: str = Query(...)):
     return ytmusic_svc.get_mood_playlists(params)
 
 @app.get("/api/ytm/search")
-async def search_ytm(query: str = Query(...), filter: Optional[str] = Query(None)):
+def search_ytm(query: str = Query(...), filter: Optional[str] = Query(None)):
     return ytmusic_svc.search(query, filter_type=filter)
 
 @app.get("/api/ytm/suggestions")
-async def search_suggestions(query: str = Query(...)):
+def search_suggestions(query: str = Query(...)):
     return ytmusic_svc.get_search_suggestions(query)
 
 @app.get("/api/ytm/artist/{channel_id}")
-async def get_artist(channel_id: str):
+def get_artist(channel_id: str):
     data = ytmusic_svc.get_artist(channel_id)
     if not data:
         raise HTTPException(status_code=404, detail="Artist not found")
     return data
 
 @app.get("/api/ytm/album/{browse_id}")
-async def get_album(browse_id: str):
+def get_album(browse_id: str):
     data = ytmusic_svc.get_album(browse_id)
     if not data:
         raise HTTPException(status_code=404, detail="Album not found")
     return data
 
 @app.get("/api/ytm/playlist/{playlist_id}")
-async def get_playlist(playlist_id: str):
+def get_playlist(playlist_id: str):
     data = ytmusic_svc.get_playlist(playlist_id)
     if not data:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return data
 
 @app.get("/api/ytm/radio/{video_id}")
-async def get_radio(video_id: str):
+def get_radio(video_id: str):
     return ytmusic_svc.get_watch_playlist(video_id)
 
 # ==================== Stream & Audio Endpoints ====================
@@ -335,7 +335,8 @@ async def get_audio_stream(
     duration: Optional[int] = Query(0),
     quality: Optional[str] = Query("auto")
 ):
-    stream_info = stream_resolver.resolve_audio(
+    stream_info = await asyncio.to_thread(
+        stream_resolver.resolve_audio,
         video_id,
         title=title,
         artist=artist,
@@ -451,10 +452,10 @@ async def stream_audio_proxy(
     chunk_iter = None
     first_chunk = b""
     try:
-        # Fast 3.5s connect / 4.5s first-chunk timeout for third-party addon hosts
+        # Allow enough time (5.5s connect / 7.5s first-chunk) for cold-starting FLAC addon hosts
         is_addon = stream_info.get("source") == "addon" or "pencari" in stream_url.lower()
-        connect_timeout = 3.5 if is_addon else 8.0
-        first_read_timeout = 4.5 if is_addon else 10.0
+        connect_timeout = 5.5 if is_addon else 8.0
+        first_read_timeout = 7.5 if is_addon else 10.0
         stream_cm, resp, chunk_iter, first_chunk = await _open_and_read_first_chunk(
             stream_url, remote_headers, connect_timeout, first_read_timeout
         )
@@ -837,7 +838,7 @@ def stream_video_proxy(video_id: str, request: Request):
         raise HTTPException(status_code=502, detail=f"Failed to fetch video: {e}")
 
 @app.get("/api/stream/{video_id}/segments")
-async def get_skip_segments(video_id: str):
+def get_skip_segments(video_id: str):
     if not config_mgr.get("sponsorblock_enabled", True):
         return []
     cats = config_mgr.get("sponsorblock_categories", ["sponsor", "intro", "outro", "music_offtopic"])
@@ -846,7 +847,7 @@ async def get_skip_segments(video_id: str):
 # ==================== Lyrics Endpoints ====================
 
 @app.get("/api/lyrics")
-async def get_lyrics(
+def get_lyrics(
     title: str = Query(...),
     artist: str = Query(""),
     duration: int = Query(0)
@@ -859,7 +860,7 @@ class InspectRequest(BaseModel):
     url: str
 
 @app.post("/api/downloader/inspect")
-async def inspect_url(req: InspectRequest):
+def inspect_url(req: InspectRequest):
     try:
         return downloader_engine.inspect_url(req.url)
     except Exception as e:
@@ -952,7 +953,7 @@ class SpotifyImportRequest(BaseModel):
     save_to_library: bool = True
 
 @app.post("/api/spotify/import")
-async def import_spotify(req: SpotifyImportRequest):
+def import_spotify(req: SpotifyImportRequest):
     try:
         return spotify_importer.import_and_match(req.url, limit=req.limit, save_to_library=req.save_to_library)
     except Exception as e:
@@ -1020,7 +1021,7 @@ async def delete_plugin(plugin_id: str):
     return {"status": "ok" if success else "error"}
 
 @app.post("/api/plugins/{plugin_id}/test")
-async def test_plugin(plugin_id: str):
+def test_plugin(plugin_id: str):
     result = plugin_svc.test_plugin(plugin_id)
     return result
 

@@ -517,11 +517,16 @@ function initAudioEngine(state: PlayerState) {
       }, 400);
     }
     if (streamStallTimer) clearTimeout(streamStallTimer);
+    // Allow up to 15s during initial stream handshake (readyState===0, currentTime===0)
+    // so lossless FLAC resolution/cold-start finishes without premature downgrade to Opus;
+    // keep fast 3.5s failover once playback has started.
+    const isInitialStartup = audioElement && audioElement.readyState === 0 && audioElement.currentTime === 0;
+    const stallLimitMs = isInitialStartup ? 15000 : 3500;
     streamStallTimer = setTimeout(() => {
       if (!userExplicitlyPaused && audioElement && !audioElement.ended && audioElement.readyState < 3) {
         triggerStreamRecovery('buffer_waiting_timeout');
       }
-    }, 3000);
+    }, stallLimitMs);
   });
 
   audioElement.addEventListener('stalled', () => {
@@ -534,11 +539,13 @@ function initAudioEngine(state: PlayerState) {
       }, 400);
     }
     if (streamStallTimer) clearTimeout(streamStallTimer);
+    const isInitialStartup = audioElement && audioElement.readyState === 0 && audioElement.currentTime === 0;
+    const stallLimitMs = isInitialStartup ? 15000 : 3500;
     streamStallTimer = setTimeout(() => {
       if (!userExplicitlyPaused && audioElement && !audioElement.ended) {
         triggerStreamRecovery('network_stalled_timeout');
       }
-    }, 3000);
+    }, stallLimitMs);
   });
 
   audioElement.addEventListener('playing', () => {
