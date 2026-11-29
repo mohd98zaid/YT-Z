@@ -41,6 +41,20 @@ class AudioCacheManager:
         except Exception as e:
             logger.debug(f"Cache invalidation note for {video_id}: {e}")
 
+    def mark_lossless_checked(self, video_id: str) -> None:
+        """Record that lossless upgrade was checked for a cached lossy track."""
+        _, meta_file, _ = self.get_file_paths(video_id)
+        try:
+            with self._lock:
+                if meta_file.exists():
+                    with open(meta_file, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    meta["lossless_checked"] = True
+                    with open(meta_file, "w", encoding="utf-8") as f:
+                        json.dump(meta, f)
+        except Exception as e:
+            logger.debug(f"mark_lossless_checked note for {video_id}: {e}")
+
     def get_file_paths(self, video_id: str) -> Tuple[Path, Path, Path]:
         safe_id = "".join(c for c in video_id if c.isalnum() or c in ("-", "_"))
         audio_file = self.cache_dir / f"{safe_id}.audio"

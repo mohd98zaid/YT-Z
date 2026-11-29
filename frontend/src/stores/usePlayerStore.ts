@@ -521,7 +521,7 @@ function initAudioEngine(state: PlayerState) {
     // so lossless FLAC resolution/cold-start finishes without premature downgrade to Opus;
     // keep fast 3.5s failover once playback has started.
     const isInitialStartup = audioElement && audioElement.readyState === 0 && audioElement.currentTime === 0;
-    const stallLimitMs = isInitialStartup ? 15000 : 3500;
+    const stallLimitMs = isInitialStartup ? 15000 : 6000;
     streamStallTimer = setTimeout(() => {
       if (!userExplicitlyPaused && audioElement && !audioElement.ended && audioElement.readyState < 3) {
         triggerStreamRecovery('buffer_waiting_timeout');
@@ -540,7 +540,7 @@ function initAudioEngine(state: PlayerState) {
     }
     if (streamStallTimer) clearTimeout(streamStallTimer);
     const isInitialStartup = audioElement && audioElement.readyState === 0 && audioElement.currentTime === 0;
-    const stallLimitMs = isInitialStartup ? 15000 : 3500;
+    const stallLimitMs = isInitialStartup ? 15000 : 6000;
     streamStallTimer = setTimeout(() => {
       if (!userExplicitlyPaused && audioElement && !audioElement.ended) {
         triggerStreamRecovery('network_stalled_timeout');
@@ -1411,6 +1411,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       ...(cachedSlot?.stats ? { audioStats: cachedSlot.stats } : {}),
     });
 
+    // Fetch Lyrics immediately in parallel (never wait for await audioElement.play(),
+    // which can take several seconds or throw AbortError on recovery/autoplay)
+    get().loadLyrics(effectiveTrack);
+
     // Persist session to localStorage
     try {
       localStorage.setItem('ytz_persisted_current_track', JSON.stringify(effectiveTrack));
@@ -1526,6 +1530,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
         // Fetch stream metadata with Lossless Addon details in background
         api.getAudioStream(videoId, track.title, track.artist, durParam, quality).then((streamInfo) => {
+          if (resolutionId !== currentTrackResolutionId) return;
           const isLosslessStream = Boolean(streamInfo.isLossless);
           const effectiveCodec = (streamInfo.codec || (isLosslessStream ? 'flac' : 'opus')).toLowerCase();
           const effectiveBitrate = streamInfo.bitrate || (isLosslessStream ? 1535 : (effectiveCodec === 'opus' ? 160 : 320));
@@ -1553,22 +1558,26 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
             };
           });
         }).catch(() => {
-          set({
-            audioStats: {
-              codec: 'opus',
-              bitrate: 160,
-              duration: track.durationSeconds || 0,
-              provider: 'YouTube Music Direct (160k Opus)',
-              isLossless: false,
-              sampleRate: 48000,
-              bitDepth: 16,
-              qualityTier: 'standard',
-            },
-          });
+          if (resolutionId !== currentTrackResolutionId) return;
+          set((s) => ({
+            audioStats: s.audioStats?.isLossless
+              ? s.audioStats
+              : {
+                  codec: 'opus',
+                  bitrate: 160,
+                  duration: track.durationSeconds || 0,
+                  provider: 'YouTube Music Direct (160k Opus)',
+                  isLossless: false,
+                  sampleRate: 48000,
+                  bitDepth: 16,
+                  qualityTier: 'standard',
+                },
+          }));
         });
 
         // Fetch SponsorBlock skip segments in background
         api.getSkipSegments(videoId).then((segs) => {
+          if (resolutionId !== currentTrackResolutionId) return;
           set({ skipSegments: segs || [] });
         }).catch(() => {});
       }
@@ -1603,9 +1612,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           }
         }
       }
-
-      // Fetch Lyrics in background
-      get().loadLyrics(track);
 
       // Update OS / Windows MediaSession metadata & hardware keys
       if (typeof window !== 'undefined' && 'mediaSession' in navigator) {
@@ -2085,9 +2091,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     set({ isLyricsLoading: true });
     try {
       const res = await api.getLyrics(track.title, track.artist, track.durationSeconds || 0);
+      const cur = get().currentTrack;
+      if (cur && cur.id !== track.id && (cur.videoId || cur.id) !== (track.videoId || track.id)) {
+        return;
+      }
       set({ lyrics: res, isLyricsLoading: false });
     } catch {
-      set({ lyrics: null, isLyricsLoading: false });
+      const cur = get().currentTrack;
+      if (!cur || cur.id === track.id || (cur.videoId || cur.id) === (track.videoId || track.id)) {
+        set({ lyrics: null, isLyricsLoading: false });
+      }
     }
   },
 

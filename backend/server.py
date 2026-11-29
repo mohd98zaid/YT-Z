@@ -368,6 +368,10 @@ async def stream_audio_proxy(
     range_header = request.headers.get("Range")
     is_recovery = bool(recovery or resume)
 
+    loop = asyncio.get_event_loop()
+    stream_info = None
+    upgrade_lossless_cache = False
+
     # If the client triggered failover recovery/resume, invalidate any broken cached file
     # and clear the resolved URL cache so we get a clean native YouTube stream.
     if is_recovery:
@@ -381,9 +385,28 @@ async def stream_audio_proxy(
         quality = "standard"
     else:
         # 1. Check local audio cache on disk first (0ms instant response)
-        cached_resp = audio_cache.serve_cached(video_id, range_header=range_header)
-        if cached_resp is not None:
-            return cached_resp
+        # If user wants lossless and cached file is lossy & untested for lossless upgrade, check once!
+        if audio_cache.is_cached(video_id):
+            cached_meta = audio_cache.get_metadata(video_id) or {}
+            if quality == "lossless" and not cached_meta.get("isLossless") and not cached_meta.get("lossless_checked"):
+                candidate_info = await loop.run_in_executor(
+                    None,
+                    lambda: stream_resolver.resolve_audio(
+                        video_id,
+                        title=title,
+                        artist=artist,
+                        quality="lossless"
+                    )
+                )
+                if candidate_info and candidate_info.get("isLossless") and candidate_info.get("streamUrl"):
+                    stream_info = candidate_info
+                    upgrade_lossless_cache = True
+                else:
+                    audio_cache.mark_lossless_checked(video_id)
+            if not upgrade_lossless_cache:
+                cached_resp = audio_cache.serve_cached(video_id, range_header=range_header)
+                if cached_resp is not None:
+                    return cached_resp
 
     # Parse byte offset if Range header is present
     base_offset = 0
@@ -395,17 +418,17 @@ async def stream_audio_proxy(
         except Exception:
             base_offset = 0
 
-    # 2. Resolve audio stream metadata
-    loop = asyncio.get_event_loop()
-    stream_info = await loop.run_in_executor(
-        None,
-        lambda: stream_resolver.resolve_audio(
-            video_id,
-            title=title,
-            artist=artist,
-            quality=quality
+    # 2. Resolve audio stream metadata (if not already resolved during lossless cache upgrade check)
+    if stream_info is None:
+        stream_info = await loop.run_in_executor(
+            None,
+            lambda: stream_resolver.resolve_audio(
+                video_id,
+                title=title,
+                artist=artist,
+                quality=quality
+            )
         )
-    )
     if not stream_info:
         raise HTTPException(status_code=404, detail="Could not resolve audio stream for track.")
 
@@ -538,7 +561,7 @@ async def stream_audio_proxy(
     safe_id = "".join(c for c in video_id if c.isalnum() or c in ("-", "_"))
     bg_part = audio_cache.cache_dir / f"{safe_id}.{uuid.uuid4().hex[:8]}.cache.part"
     cache_f = None
-    if is_full_initial_stream and not audio_cache.is_cached(video_id):
+    if is_full_initial_stream and (upgrade_lossless_cache or not audio_cache.is_cached(video_id)):
         try:
             cache_f = open(bg_part, "wb")
         except Exception:
@@ -644,7 +667,7 @@ async def stream_audio_proxy(
                 cache_f = None
                 size_ok = bg_part.exists() and bg_part.stat().st_size > 32 * 1024
                 length_ok = (expected_total_bytes == 0) or ((base_offset + bytes_sent) >= expected_total_bytes)
-                if upstream_complete and not client_disconnected and size_ok and length_ok and not audio_cache.is_cached(video_id):
+                if upstream_complete and not client_disconnected and size_ok and length_ok and (upgrade_lossless_cache or not audio_cache.is_cached(video_id)):
                     meta = {
                         "videoId": video_id,
                         "title": title or stream_info.get("title", ""),

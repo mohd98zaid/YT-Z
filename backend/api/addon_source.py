@@ -521,8 +521,12 @@ class AddonSourceResolver:
 
             # 3. Artist matching (check across all artist tokens split by | or ,)
             artist_tokens = [a.strip() for a in re.split(r'\||,|&|feat\.?|ft\.?', target_a) if a.strip()]
-            if artist_tokens and any(tok in c_artist or c_artist in tok for tok in artist_tokens):
-                score += 35
+            if artist_tokens and c_artist:
+                if any(tok in c_artist or c_artist in tok for tok in artist_tokens):
+                    score += 35
+                else:
+                    # Penalize mismatched artists so "Song" by Artist A never beats/replaces Artist B
+                    score -= 100
             elif not artist_tokens:
                 score += 5
 
